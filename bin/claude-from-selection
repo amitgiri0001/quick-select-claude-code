@@ -1,0 +1,69 @@
+#!/bin/zsh
+# Opens a new Claude Code session in the Claude desktop app with the given text prefilled.
+# Text comes from $1, or stdin. Asks for the folder (recent folders first, last one preselected).
+# --dry-run prints the folder and prompt instead of opening.
+# Called by the "New Claude Code Session from Selection" Service and the Hammerspoon hotkey.
+
+emulate -L zsh
+
+# code/new silently cuts q at 14336 chars; stay under it so our truncation marker survives.
+MAX_CHARS=14000
+MAX_RECENTS=10
+RECENTS=$HOME/.config/claude-from-selection/recent-folders
+
+dry_run=0
+if [[ $1 == --dry-run ]]; then dry_run=1; shift; fi
+
+if (( $# )); then text=$1; else text=$(/usr/bin/head -c 65536); fi
+text=$(print -rn -- "$text" | /usr/bin/head -c 65536 | /usr/bin/iconv -c -f UTF-8 -t UTF-8)
+[[ -z ${text//[[:space:]]/} ]] && exit 0
+
+recents=()
+[[ -r $RECENTS ]] && for p in ${(f)"$(<$RECENTS)"}; do [[ -d $p ]] && recents+=$p; done
+
+folder=$(R=${(F)recents} /usr/bin/osascript -l JavaScript -e '
+ObjC.import("stdlib");
+function run() {
+  var app = Application.currentApplication();
+  app.includeStandardAdditions = true;
+  app.activate();
+  var home = $.getenv("HOME"), r = $.getenv("R"), recents = r ? r.split("\n") : [];
+  var BROWSE = "Browse…";
+  if (recents.length) {
+    var labels = recents.map(p => p === home ? "~" : p.startsWith(home + "/") ? "~" + p.slice(home.length) : p);
+    var res = app.chooseFromList(labels.concat([BROWSE]), {
+      withTitle: "Claude Code", withPrompt: "Open the session in:",
+      defaultItems: [labels[0]], okButtonName: "Open"
+    });
+    if (res === false) $.exit(1);
+    if (res[0] !== BROWSE) return recents[labels.indexOf(res[0])];
+  }
+  var f = app.chooseFolder({
+    withPrompt: "Open the Claude Code session in:",
+    defaultLocation: Path(recents[0] || home)
+  });
+  return f.toString().replace(/(.)\/$/, "$1");
+}' 2>/dev/null) || exit 0
+[[ -d $folder ]] || exit 0
+
+/bin/mkdir -p ${RECENTS:h}
+print -rl -- $folder ${recents:#${(b)folder}} | /usr/bin/head -$MAX_RECENTS > $RECENTS
+
+result=$(V=$text F=$folder MAX=$MAX_CHARS DRY=$dry_run /usr/bin/osascript -l JavaScript -e '
+ObjC.import("stdlib");
+function run() {
+  var t = $.getenv("V"), f = $.getenv("F"), max = Number($.getenv("MAX"));
+  var runs = t.match(/`+/g) || [];
+  var fence = "`".repeat(Math.max(2, ...runs.map(r => r.length)) + 1);
+  var head = "Selected text:\n" + fence + "\n", tail = "\n" + fence + "\n\n", mark = "\n…[truncated]";
+  if (head.length + t.length + tail.length > max) {
+    var n = max - head.length - tail.length - mark.length;
+    if (/[\uD800-\uDBFF]/.test(t.charAt(n - 1))) n--;
+    t = t.slice(0, n) + mark;
+  }
+  var q = head + t + tail;
+  if ($.getenv("DRY") === "1") return "folder: " + f + "\nchars:  " + q.length + "\n----\n" + q;
+  return "claude://code/new?folder=" + encodeURIComponent(f) + "&q=" + encodeURIComponent(q) + "&source=services";
+}') || exit 1
+
+if (( dry_run )); then print -r -- $result; else /usr/bin/open "$result"; fi
